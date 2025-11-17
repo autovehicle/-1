@@ -327,13 +327,8 @@ void getEgoStatus (const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
 // ---------------Steer Angle Control------------------
 double getPPSteerAngle (const vector<egoPath>& path) {
     egoPath bestPoint = findWaypoint(path, L_d);
-    egoPath worstPoint = detectFront(path);
     int closest_idx = findClosestPointPP(path);
     int coner_idx = findConerIdx(path);
-
-    double err_e = worstPoint.e;
-    double err_n = worstPoint.n;
-    double err_u = worstPoint.u;
 
     double target_e = bestPoint.e;
     double target_n = bestPoint.n;
