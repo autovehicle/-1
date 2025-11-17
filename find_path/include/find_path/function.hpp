@@ -6,6 +6,7 @@
 # include <ros/ros.h>
 # include <morai_msgs/GPSMessage.h>
 # include <sensor_msgs/Imu.h> //imu 데이터값 들어있는 메세지 헤더파일 include
+# include <morai_msgs/EgoVehicleStatus.h>
 # include <cmath>
 # include <vector>
 # include <ros/package.h>
@@ -17,9 +18,12 @@ double pi = M_PI;
 const double e = 0.006694379991;
 const double a = 6378137.0;
 
-double current_e = 0.0;
-double current_n = 0.0;
-double current_yaw = 1.0;
+static double current_e = 0.0;
+static double current_n = 0.0;
+static double current_yaw = 1.0;
+double cur_vel;
+double L = 3.0;
+double L_d;
 
 // 경로 저장 컨테이너
 struct egoPath {double e, n ,u;};       // path.txt의 한줄을 struct에 저장
@@ -131,8 +135,26 @@ bool loadPath() {
     return true;
 }
 
-int findClosestPoint (const vector<egoPath>& path) {
-    int closest_index = 0;
+int findClosestPointST (const vector<egoPath>& path) {
+    static int closest_index = 0;
+    double min_d = -1.0;
+
+    for (int i = 0; i <= path.size(); i++) {
+        double de = path[i].e - current_e;
+        double dn = path[i].n - current_n;
+        double d = hypot(de, dn);
+
+        if (min_d == -1.0 || d < min_d) {
+            min_d = d;
+            closest_index = i;
+        }
+    }
+    cout << "closest_index" << closest_index << endl;                     
+    return closest_index;
+}
+
+int findClosestPointPP (const vector<egoPath>& path) {
+    static int closest_index = 0;
     double min_d = -1.0;
 
     for (int i = 0; i < path.size(); i++) {
@@ -145,7 +167,33 @@ int findClosestPoint (const vector<egoPath>& path) {
             closest_index = i;
         }
     }
+    cout << "closest_index" << closest_index << endl;                     
     return closest_index;
+}
+
+egoPath findWaypoint (const vector<egoPath>& path, double L_d) {
+    if (path.empty()) {
+        cout <<"경로를 못 찾았습니다" << endl;
+        return egoPath{current_e, current_n, 0.0};
+    }
+
+    // 1. 현재 차와 가장 가까운 경로상의 인덱스 찾기
+    int closest_idx = findClosestPointPP(path);
+
+    // 2. 그 인덱스부터 "앞으로"만 경로를 탐색
+    for (int i = closest_idx; i < path.size(); ++i) {
+        double de = path[i].e - current_e;
+        double dn = path[i].n - current_n;
+        double d = hypot(de, dn);
+
+        // 3. L_d보다 멀리 있는 첫 번째 점을 찾으면 반환
+        if (d > L_d) {
+            return path[i];
+        }
+    }
+
+    // 4. 만약 L_d보다 먼 점을 못찾으면 (경로 끝에 도달) 경로의 가장 마지막 점을 목표
+    return path.back();
 }
 
 egoPath detectFront (const vector<egoPath>& path) {
@@ -155,10 +203,10 @@ egoPath detectFront (const vector<egoPath>& path) {
     }
 
     // 1. 현재 차와 가장 가까운 경로상의 인덱스 찾기
-    int closest_idx = findClosestPoint(path);
+    int closest_idx = findClosestPointST(path);
 
     // 2. 그 인덱스부터 "앞으로"만 경로를 탐색
-    for (int i = closest_idx; i < path.size(); ++i) {
+    for (int i = closest_idx; i < closest_idx+50; ++i) {
         double de = path[i].e - current_e;
         double dn = path[i].n - current_n;
         double d = hypot(de, dn);
@@ -179,7 +227,7 @@ double getYawErr (const vector<egoPath>& path) {
         return 0.0; // 0을 반환하여 오류 방지
     }
 
-    int closest_idx = findClosestPoint(path);
+    int closest_idx = findClosestPointST(path);
     int next_idx = closest_idx + 1;
 
 
@@ -197,30 +245,17 @@ double getYawErr (const vector<egoPath>& path) {
 
     double yaw_err = path_yaw - current_yaw;
 
-    // cout << "===========" << endl;
-    // cout << setprecision(6) << endl;
-    // cout << "Next Idx : " << next_idx << " \n"
-    //     << " Clost Idx : " << closest_idx << endl;
-    // cout << "DE : " << de << " DN : " << dn << endl;
-    // cout << "Yaw : " << path_yaw << endl;
-
-    // cout << path[next_idx].e << " ||| " << path[closest_idx].e << endl;
-    // cout << path[next_idx].n << " ||| " << path[closest_idx].n << endl;
-    // cout << path_yaw << endl;
-    // cout << current_yaw << endl;
-    // cout << yaw_err << endl;
-    // cout << closest_idx << endl;
-    // cout << "============" << endl;
-
     if(yaw_err > M_PI) yaw_err = yaw_err - 2*M_PI;
     else if (yaw_err < -M_PI) yaw_err = yaw_err + 2*M_PI;
 
     return yaw_err;
 }
 
-double getSignedDistanceErr(const vector<egoPath>& path, int closest_idx) {
+double getSignedDistanceErr(const vector<egoPath>& path) {
     // 1. detect할 경로의 시작점(p_start)과 끝점(p_end)을 정의
     egoPath p_start, p_end;
+    int closest_idx = findClosestPointST(path);
+
 
     if (closest_idx >= path.size() - 1) {       // 경로 끝에 도달
         p_start = path[closest_idx - 1];
@@ -249,13 +284,15 @@ double getSignedDistanceErr(const vector<egoPath>& path, int closest_idx) {
     double dn = path[closest_idx].n - current_n;
     double magnitude = hypot(de, dn);
 
+    cout << current_e << endl;
+
     // 7. 부호 * 크기 반환
     return sign * magnitude;
 }
     
 int findConerIdx (const vector<egoPath>& path) {
     static int coner_index = 0;
-    int closest_index = findClosestPoint(path) + 30;
+    int closest_index = findClosestPointST(path) + 30;
 
     int next_index = closest_index + 31;
     int next_index2 = closest_index + 32;
@@ -272,11 +309,128 @@ int findConerIdx (const vector<egoPath>& path) {
 
     double curvance = 1000*(path_yaw2 - path_yaw1);
 
-    if (curvance < -50.0 || curvance > 50.0) {
+    if (curvance < -55.0 || curvance > 55.0) {
         coner_index = closest_index;
     }
-
+    cout << "closest_index" << closest_index << endl;
+    cout << "coner_index" << coner_index << endl;
     return coner_index;
 
     
 }
+
+void getEgoStatus (const morai_msgs::EgoVehicleStatus::ConstPtr& msg) {
+    double v_mps = msg->velocity.x;
+    cur_vel = v_mps;
+}
+
+// ---------------Steer Angle Control------------------
+double getPPSteerAngle (const vector<egoPath>& path) {
+    egoPath bestPoint = findWaypoint(path, L_d);
+    egoPath worstPoint = detectFront(path);
+    int closest_idx = findClosestPointPP(path);
+    int coner_idx = findConerIdx(path);
+
+    double err_e = worstPoint.e;
+    double err_n = worstPoint.n;
+    double err_u = worstPoint.u;
+
+    double target_e = bestPoint.e;
+    double target_n = bestPoint.n;
+    double target_u = bestPoint.u;
+
+    double de = target_e - current_e;
+    double dn = target_n - current_n;
+
+    double a = atan2(dn, de) - current_yaw;
+    double steer_angle_pp = atan2(2 * L * sin(a), L_d);
+
+    if (closest_idx > coner_idx-130 && closest_idx < coner_idx+50) {
+
+        double L_d_low = 5.0;
+        L_d = L_d_low;
+    }
+    else {
+        double L_d_high = 10.0;
+        L_d = L_d_high;
+    }
+    return steer_angle_pp;
+}
+
+double getSTSteerAngle (const vector<egoPath>& path) {
+    double y_err = getYawErr(path);
+    double d_err = getSignedDistanceErr(path);
+    double closest_idx = findClosestPointST(path);
+    double coner_idx = findConerIdx(path);
+    double steer_angle_st;
+
+
+    if (closest_idx > coner_idx-130 && closest_idx < coner_idx+10) {
+        double k = 3.6;
+        steer_angle_st = y_err + atan2(k * d_err, cur_vel);
+    }
+    else {
+        double k = 0.6;
+        steer_angle_st = y_err + atan2(k * d_err, cur_vel);
+    }
+    return steer_angle_st;
+}
+
+double getSteerAngle () {
+    double k_pp = 0.65;
+    double k_st = 1-k_pp;
+
+    double steer_angle_pp = getPPSteerAngle(path);
+    double steer_angle_st = getSTSteerAngle(path);
+    double steer_angle = (k_pp * steer_angle_pp + k_st * steer_angle_st);
+
+    return steer_angle;
+}
+
+// ----------------Velocity Control----------------------
+double getControlSignal () {
+    double kp = 0.1;        // 바꿔야하는 변수~~!!!~!~!~
+    double ki = 0.0007;
+    double kd = 0.007;
+
+    double delta_time = 0.02;  // 1s
+    // -----------------------Gain + constant Variables--------------------------
+    double ref_vel;
+    int closest_idx = findClosestPointST(path);
+    int coner_idx = findConerIdx(path);
+    static double I_control_sum = 0.0;
+    static double last_error = 0.0;
+   
+
+    if (closest_idx > path.size()-1000) {
+        ref_vel = 5.0 / 3.6;
+    }
+    else if (closest_idx > coner_idx-400 && closest_idx < coner_idx) {
+        ref_vel = 20.0 / 3.6;
+    }
+    else {
+        ref_vel = 60.0 / 3.6;
+    }
+
+    double error = ref_vel - cur_vel;      
+
+    double P_control = kp * error;
+
+    I_control_sum = I_control_sum + (error * delta_time);  
+    double I_control = ki * I_control_sum;
+
+    double D_control = kd * (error - last_error) / delta_time;
+    last_error = error;
+
+    double control_signal = P_control + I_control + D_control;
+
+    cout << "ref_vel" << ref_vel << endl;
+    cout << "cul_vel: " << cur_vel << endl;
+    cout << "control_signal" << control_signal << endl;
+    cout << "I_control" << I_control << endl;
+    cout << "D_control" << D_control << endl;
+
+
+    return control_signal;
+}
+
